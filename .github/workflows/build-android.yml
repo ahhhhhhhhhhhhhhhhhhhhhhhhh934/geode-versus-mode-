@@ -57,12 +57,19 @@ jobs:
           path: .
           build-config: Release
           android-min-sdk: "24"
-      - name: Verify package
+      - name: Verify platform package
         env:
           OUTPUT: ${{ steps.package.outputs.build-output }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          find "$OUTPUT" -maxdepth 1 -type f -name '*.geode' -print -quit | grep -q .
+          PACKAGE="$(find "$OUTPUT" -maxdepth 1 -type f -name '*.geode' -print -quit)"
+          test -n "$PACKAGE"
+          if [[ "$TARGET" == "Android64" ]]; then
+            unzip -Z1 "$PACKAGE" | grep -Fxq "versus.mode.android64.so"
+          else
+            unzip -Z1 "$PACKAGE" | grep -Fxq "versus.mode.ios.dylib"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -104,13 +111,43 @@ jobs:
           pattern: Versus-Mode-*
           path: release-assets
           merge-multiple: false
-      - name: Publish all compatibility packages
+      - name: Assemble universal Geode package
+        run: |
+          set -euo pipefail
+          ANDROID_PACKAGE="$(find release-assets/Versus-Mode-GD-2.2081-Android64 -maxdepth 1 -name '*.geode' -print -quit)"
+          IOS_PACKAGE="$(find release-assets/Versus-Mode-GD-2.2081-iOS -maxdepth 1 -name '*.geode' -print -quit)"
+          test -n "$ANDROID_PACKAGE"
+          test -n "$IOS_PACKAGE"
+          mkdir -p universal-package
+          python3 - "$ANDROID_PACKAGE" "$IOS_PACKAGE" universal-package/versus.mode.geode <<'PY'
+          import sys, zipfile
+          android, ios, output = sys.argv[1:]
+          with zipfile.ZipFile(android) as az, zipfile.ZipFile(ios) as iz:
+              a = {n: az.read(n) for n in az.namelist()}
+              i = {n: iz.read(n) for n in iz.namelist()}
+          required_android = "versus.mode.android64.so"
+          required_ios = "versus.mode.ios.dylib"
+          if required_android not in a or required_ios not in i:
+              raise SystemExit("Missing platform binary; refusing to publish")
+          if a.get("mod.json") != i.get("mod.json"):
+              raise SystemExit("Android/iOS metadata mismatch; refusing to publish")
+          a[required_ios] = i[required_ios]
+          with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as out:
+              for name, data in a.items():
+                  out.writestr(name, data)
+          with zipfile.ZipFile(output) as check:
+              names = set(check.namelist())
+              if not {required_android, required_ios, "mod.json"}.issubset(names):
+                  raise SystemExit("Universal package verification failed")
+          print("Verified Android64 + iOS binaries in", output)
+          PY
+      - name: Publish universal compatibility package
         uses: softprops/action-gh-release@v2
         with:
           name: Versus Mode ${{ steps.version.outputs.version }}
           tag_name: ${{ steps.version.outputs.version }}
           target_commitish: ${{ steps.version.outputs.commit }}
           generate_release_notes: true
-          files: release-assets/**/versus.mode.geode
+          files: universal-package/versus.mode.geode
           fail_on_unmatched_files: true
           make_latest: true
